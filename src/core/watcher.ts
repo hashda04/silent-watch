@@ -2,6 +2,7 @@ export interface SilentWatchConfig {
   backendUrl?: string;
   debug?: boolean;
   silentFailureTimeoutMs?: number; // default 700ms
+  ignoreSelectors?: string[];      // CSS selectors to ignore
 }
 
 interface UserEvent {
@@ -22,9 +23,11 @@ export class SilentWatch {
       ...config,
     };
 
-    // store original fetch once
     this.originalFetch = window.fetch.bind(window);
     this.patchNetworkCalls();
+    this.patchNavigation();
+    this.patchHistory();
+    this.patchDomObserver(); // ✅ new: DOM mutation detection
   }
 
   private debugLog(...args: any[]) {
@@ -33,16 +36,15 @@ export class SilentWatch {
     }
   }
 
-  // Called when ANY network attempt happens (success, fail, CORS, 404 etc.)
-  private markLatestEventSatisfied(url: string, status: number | string) {
-    this.debugLog("Network call detected:", url, "status:", status);
+  private markLatestEventSatisfied(source: string, status?: number | string) {
+    this.debugLog("Action satisfied by:", source, status || "");
     this.networkCallDetected = true;
   }
 
+  // --- Patch fetch / XHR ---
   private patchNetworkCalls() {
     const self = this;
 
-    // --- Patch fetch ---
     if (this.originalFetch) {
       window.fetch = function (
         this: typeof window,
@@ -50,24 +52,22 @@ export class SilentWatch {
       ): ReturnType<typeof window.fetch> {
         const url = args[0] instanceof Request ? args[0].url : String(args[0]);
 
-        // Ignore SilentWatch’s own logs
         if (self.config.backendUrl && url.includes(self.config.backendUrl)) {
           return self.originalFetch!(...args);
         }
 
         return self.originalFetch!(...args)
           .then((response) => {
-            self.markLatestEventSatisfied(url, response.status);
+            self.markLatestEventSatisfied("fetch", response.status);
             return response;
           })
           .catch((err) => {
-            self.markLatestEventSatisfied(url, "FETCH_ERROR");
+            self.markLatestEventSatisfied("fetch", "FETCH_ERROR");
             throw err;
           });
       };
     }
 
-    // --- Patch XMLHttpRequest ---
     const originalXhrOpen = XMLHttpRequest.prototype.open;
     XMLHttpRequest.prototype.open = function (
       this: XMLHttpRequest,
@@ -80,11 +80,65 @@ export class SilentWatch {
       }
 
       this.addEventListener("loadend", function () {
-        self.markLatestEventSatisfied(url, this.status);
+        self.markLatestEventSatisfied("xhr", this.status);
       });
 
       return originalXhrOpen.apply(this, args);
     } as typeof originalXhrOpen;
+  }
+
+  // --- Full-page navigation ---
+  private patchNavigation() {
+    const self = this;
+    const markNavigation = (type: string) => {
+      self.markLatestEventSatisfied(type);
+    };
+
+    window.addEventListener("beforeunload", () => markNavigation("beforeunload"));
+    window.addEventListener("popstate", () => markNavigation("popstate"));
+    window.addEventListener("hashchange", () => markNavigation("hashchange"));
+  }
+
+  // --- SPA routing (React, Vue, Next.js) ---
+  private patchHistory() {
+    const self = this;
+
+    const wrap = (method: "pushState" | "replaceState") => {
+      const original = history[method];
+      history[method] = function (
+        data: any,
+        unused: string,
+        url?: string | URL | null
+      ): void {
+        self.markLatestEventSatisfied(`history.${method}`);
+        return original.apply(this, [data, unused, url]);
+      };
+    };
+
+    wrap("pushState");
+    wrap("replaceState");
+
+    // back/forward button
+    window.addEventListener("popstate", () => {
+      self.markLatestEventSatisfied("history.popstate");
+    });
+  }
+
+  // --- Detect DOM changes for SPA-only updates ---
+  private patchDomObserver() {
+    const self = this;
+    const targetNode = document.body;
+    const config = { childList: true, subtree: true };
+
+    const callback = (mutationsList: MutationRecord[]) => {
+      if (mutationsList.length > 0) {
+        self.debugLog("DOM change detected, marking action as handled");
+        self.networkCallDetected = true;
+      }
+    };
+
+    const observer = new MutationObserver(callback);
+    observer.observe(targetNode, config);
   }
 
   private sendLog(event: any) {
@@ -105,7 +159,7 @@ export class SilentWatch {
       this.sendLog({ ...userEvent.eventInfo, silentFailure: true });
     } else {
       this.debugLog(
-        "Network activity detected, skipping silent failure log for:",
+        "Action satisfied by network/navigation/SPA route/DOM change:",
         userEvent.eventInfo
       );
     }
@@ -127,7 +181,6 @@ export class SilentWatch {
       const timestamp = Date.now();
       self.networkCallDetected = false;
 
-      // clear previous pending events
       if (self.pendingEvents.length > 0) {
         self.pendingEvents.forEach((e) => {
           if (e.timerId) clearTimeout(e.timerId);
@@ -145,7 +198,7 @@ export class SilentWatch {
       self.pendingEvents.push({ eventInfo, timestamp, timerId });
     };
 
-    // Monitor actionable clicks
+    // --- Clicks ---
     document.addEventListener("click", (e) => {
       const target = e.target as HTMLElement;
       const tag = target.tagName.toLowerCase();
@@ -153,6 +206,14 @@ export class SilentWatch {
       const actionableTags = ["button", "a"];
       if (!actionableTags.includes(tag)) {
         self.debugLog("Ignored click on non-actionable element:", tag);
+        return;
+      }
+
+      if (
+        self.config.ignoreSelectors &&
+        self.config.ignoreSelectors.some((sel) => target.matches(sel))
+      ) {
+        self.debugLog("Ignored click due to ignoreSelectors:", target);
         return;
       }
 
@@ -175,9 +236,18 @@ export class SilentWatch {
       queueEvent(eventInfo);
     });
 
-    // Monitor form submissions
+    // --- Form submissions ---
     document.addEventListener("submit", (e) => {
       const form = e.target as HTMLFormElement;
+
+      if (
+        self.config.ignoreSelectors &&
+        self.config.ignoreSelectors.some((sel) => form.matches(sel))
+      ) {
+        self.debugLog("Ignored form due to ignoreSelectors:", form);
+        return;
+      }
+
       const eventInfo = {
         type: "form_submit",
         id: form.id || null,
