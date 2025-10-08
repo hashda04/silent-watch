@@ -1,4 +1,5 @@
-import type { TrackedEvent, SilentWatchConfig, Event } from "../types";
+// src/core/watcher.ts
+import type { SilentWatchConfig, Event } from "../types";
 
 export class SilentWatch {
   private pendingEvents: Event[] = [];
@@ -10,12 +11,12 @@ export class SilentWatch {
     this.config = {
       debug: false,
       flushInterval: 5000,
-      batchSize: 5,          // flush when 5 events collected
       logToBackend: true,
       ignoreSelectors: [],
       ...config,
     };
 
+    // Node.js support
     if (typeof window === "undefined") {
       (async () => {
         try {
@@ -39,15 +40,8 @@ export class SilentWatch {
     }
 
     this.pendingEvents.push(event);
-
     if (this.config.debug) console.log("[SilentWatch] Event queued:", event);
-
-    // Flush immediately if batchSize reached
-    if (this.pendingEvents.length >= this.config.batchSize!) {
-      this.flush();
-    } else {
-      this.scheduleFlush();
-    }
+    this.scheduleFlush();
   }
 
   log(description: string) {
@@ -61,10 +55,10 @@ export class SilentWatch {
 
   private scheduleFlush() {
     if (this.flushTimer) return;
-    this.flushTimer = setTimeout(() => this.flush(), this.config.flushInterval);
+    this.flushTimer = setTimeout(() => this.flushNow(), this.config.flushInterval);
   }
 
-  private async flush() {
+  async flushNow() {
     if (!this.pendingEvents.length) return;
 
     const eventsToSend = [...this.pendingEvents];
@@ -82,13 +76,13 @@ export class SilentWatch {
           },
           body: JSON.stringify({ events: eventsToSend }),
         });
-      } catch {
-        // silently ignore backend errors
+      } catch (err) {
+        if (this.config.debug) console.error("[SilentWatch] Flush error:", err);
       }
     }
 
     if (this.config.debug)
-      console.log(`[SilentWatch] Flushed ${eventsToSend.length} event(s)`);
+      console.log(`[SilentWatch] Flushed ${eventsToSend.length} events`);
   }
 
   start() {
@@ -101,5 +95,6 @@ export class SilentWatch {
   }
 }
 
+// Utilities
 export const initSilentWatch = (config?: SilentWatchConfig) => new SilentWatch(config);
 export const createSilentWatch = initSilentWatch;

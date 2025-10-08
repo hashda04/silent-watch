@@ -15,7 +15,7 @@ const PORT = process.env.PORT || 4001;
 // --- Debug: check API_KEY ---
 console.log("[SilentWatch] Loaded API_KEY:", process.env.API_KEY);
 
-// --- MongoDB ---
+// --- MongoDB Connection ---
 mongoose
   .connect(process.env.MONGO_URI)
   .then(() => console.log("[SilentWatch] MongoDB connected"))
@@ -24,16 +24,19 @@ mongoose
     process.exit(1);
   });
 
-// Schema + TTL
+// --- Log Schema + TTL (auto-delete old logs) ---
 const logSchema = new mongoose.Schema({
   timestamp: { type: Date, default: Date.now },
   event: Object,
   silentFailure: { type: Boolean, default: false },
 });
+
 const retentionDays = parseInt(process.env.LOG_RETENTION_DAYS || "30", 10);
 logSchema.index({ timestamp: 1 }, { expireAfterSeconds: retentionDays * 86400 });
+
 const Log = mongoose.model("Log", logSchema);
 
+// --- Middleware ---
 app.use(cors());
 app.use(express.json());
 
@@ -44,7 +47,7 @@ const limiter = rateLimit({
 });
 app.use(limiter);
 
-// --- Middleware: API key check ---
+// --- API key validation ---
 app.use((req, res, next) => {
   const apiKey = req.headers["x-api-key"];
   if (apiKey !== process.env.API_KEY) {
@@ -152,7 +155,6 @@ cron.schedule("*/5 * * * *", async () => {
     console.error(`[${new Date().toISOString()}] Cron job error:`, err);
   }
 });
-
 
 // --- Start server ---
 app.listen(PORT, () => {
