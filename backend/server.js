@@ -5,30 +5,55 @@ import nodemailer from "nodemailer";
 import fetch from "node-fetch";
 import cron from "node-cron";
 import dotenv from "dotenv";
+import rateLimit from "express-rate-limit";
 
-dotenv.config(); // Load .env file
+dotenv.config();
 
 const app = express();
-const PORT = 4001;
+const PORT = process.env.PORT || 4001;
 
-// MongoDB Connection
-mongoose.connect(process.env.MONGO_URI, {
-  useNewUrlParser: true,
-  useUnifiedTopology: true,
-});
+// --- Debug: check API_KEY ---
+console.log("[SilentWatch] Loaded API_KEY:", process.env.API_KEY);
 
-// Schema
+// --- MongoDB ---
+mongoose
+  .connect(process.env.MONGO_URI)
+  .then(() => console.log("[SilentWatch] MongoDB connected"))
+  .catch((err) => {
+    console.error("[SilentWatch] MongoDB connection error:", err);
+    process.exit(1);
+  });
+
+// Schema + TTL
 const logSchema = new mongoose.Schema({
   timestamp: { type: Date, default: Date.now },
   event: Object,
   silentFailure: { type: Boolean, default: false },
 });
+const retentionDays = parseInt(process.env.LOG_RETENTION_DAYS || "30", 10);
+logSchema.index({ timestamp: 1 }, { expireAfterSeconds: retentionDays * 86400 });
 const Log = mongoose.model("Log", logSchema);
 
 app.use(cors());
 app.use(express.json());
 
-// --- API Routes --- //
+// --- Rate limiting ---
+const limiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 100,
+});
+app.use(limiter);
+
+// --- Middleware: API key check ---
+app.use((req, res, next) => {
+  const apiKey = req.headers["x-api-key"];
+  if (apiKey !== process.env.API_KEY) {
+    return res.status(403).json({ error: "Forbidden: Invalid API Key" });
+  }
+  next();
+});
+
+// --- Routes ---
 app.post("/log", async (req, res) => {
   try {
     const log = new Log(req.body);
@@ -47,8 +72,12 @@ app.get("/logs", async (req, res) => {
 });
 
 app.get("/stats", async (req, res) => {
-  const total = await Log.countDocuments();
-  const failures = await Log.countDocuments({ "event.silentFailure": true });
+  const since = new Date(Date.now() - 5 * 60 * 1000);
+  const total = await Log.countDocuments({ timestamp: { $gte: since } });
+  const failures = await Log.countDocuments({
+    timestamp: { $gte: since },
+    "event.silentFailure": true,
+  });
   res.json({
     total,
     failures,
@@ -56,49 +85,77 @@ app.get("/stats", async (req, res) => {
   });
 });
 
-// --- Alerts --- //
+// --- Slack Alerts ---
 async function sendSlackAlert(message) {
   if (!process.env.SLACK_WEBHOOK) return;
-  await fetch(process.env.SLACK_WEBHOOK, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ text: message }),
-  });
+  try {
+    await fetch(process.env.SLACK_WEBHOOK, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text: message }),
+    });
+  } catch (err) {
+    console.error("Slack alert failed:", err);
+  }
 }
 
+// --- Email Alerts ---
 const transporter = nodemailer.createTransport({
-  service: "gmail",
+  host: process.env.SMTP_HOST,
+  port: Number(process.env.SMTP_PORT) || 465,
+  secure: process.env.SMTP_SECURE === "true",
   auth: {
-    user: process.env.EMAIL_USER,
-    pass: process.env.EMAIL_PASS,
+    user: process.env.SMTP_USER,
+    pass: process.env.SMTP_PASS,
   },
 });
 
 async function sendEmailAlert(subject, message) {
-  if (!process.env.EMAIL_USER || !process.env.EMAIL_PASS) return;
-  await transporter.sendMail({
-    from: `SilentWatch <${process.env.EMAIL_USER}>`,
-    to: process.env.EMAIL_USER,
-    subject,
-    text: message,
-  });
+  if (!process.env.SMTP_USER || !process.env.SMTP_PASS) return;
+  try {
+    await transporter.sendMail({
+      from: process.env.EMAIL_FROM,
+      to: process.env.EMAIL_TO,
+      subject,
+      text: message,
+    });
+  } catch (err) {
+    console.error("Email alert failed:", err);
+  }
 }
 
-// Cron Job
+// --- Cron job (every 5 mins) ---
 cron.schedule("*/5 * * * *", async () => {
-  const total = await Log.countDocuments();
-  const failures = await Log.countDocuments({ "event.silentFailure": true });
-  const failureRate = total ? (failures / total) * 100 : 0;
+  console.log(`[${new Date().toISOString()}] [SilentWatch] Cron job started`);
+  try {
+    const since = new Date(Date.now() - 5 * 60 * 1000);
+    const total = await Log.countDocuments({ timestamp: { $gte: since } });
+    const failures = await Log.countDocuments({
+      timestamp: { $gte: since },
+      "event.silentFailure": true,
+    });
+    const failureRate = total ? (failures / total) * 100 : 0;
 
-  if (failureRate > 20) {
-    const alertMsg = `🚨 High Silent Failures: ${failureRate.toFixed(2)}% in the last 5 minutes.`;
-    console.log(alertMsg);
-    await sendSlackAlert(alertMsg);
-    await sendEmailAlert("SilentWatch Alert", alertMsg);
+    console.log(
+      `[${new Date().toISOString()}] Total logs: ${total}, Failures: ${failures}, Rate: ${failureRate.toFixed(2)}%`
+    );
+
+    if (failureRate > (process.env.FAILURE_RATE_THRESHOLD || 20)) {
+      const alertMsg = `🚨 High Silent Failures: ${failureRate.toFixed(
+        2
+      )}% in the last 5 minutes.`;
+      console.log(alertMsg);
+      await sendSlackAlert(alertMsg);
+      await sendEmailAlert("SilentWatch Alert", alertMsg);
+    }
+  } catch (err) {
+    console.error(`[${new Date().toISOString()}] Cron job error:`, err);
   }
 });
 
-// Start server
+
+// --- Start server ---
 app.listen(PORT, () => {
   console.log(`[SilentWatch Backend] Running on http://localhost:${PORT}`);
+  console.log(`[SilentWatch Backend] Log retention: ${retentionDays} days`);
 });

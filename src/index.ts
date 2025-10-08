@@ -1,3 +1,6 @@
-// src/index.ts
+//src/index.ts
 
-export { SilentWatch, createSilentWatch } from './core/watcher';
+
+export { SilentWatch, initSilentWatch, createSilentWatch } from "./core/watcher";
+export type { Event, TrackedEvent, ActionEvent, SilentFailureEvent, SilentWatchConfig } from "./types";
+export { attachSilentWatchDetectors } from "./core/detector";
