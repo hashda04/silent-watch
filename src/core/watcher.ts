@@ -1,4 +1,3 @@
-// src/core/watcher.ts
 import type { SilentWatchConfig, Event } from "../types";
 
 export class SilentWatch {
@@ -7,16 +6,18 @@ export class SilentWatch {
   private config: SilentWatchConfig;
   private fetchFn: ((input: RequestInfo, init?: RequestInit) => Promise<Response>) | null = null;
 
+  private debounceTimer: any = null;
+  private debounceInterval = 300; // debounce to avoid flooding logs during quick page changes
+
   constructor(config: SilentWatchConfig = {}) {
     this.config = {
-      debug: false,
+      debug: true, // enabled for better insights during testing; disable for production
       flushInterval: 5000,
       logToBackend: true,
       ignoreSelectors: [],
       ...config,
     };
 
-    // Node.js support
     if (typeof window === "undefined") {
       (async () => {
         try {
@@ -34,14 +35,19 @@ export class SilentWatch {
   }
 
   trackEvent(event: Event) {
-    if (this.config.ignoreSelectors?.some((sel) => event.description?.includes(sel))) {
+    if (this.config.ignoreSelectors?.some(sel => event.description?.includes(sel))) {
       if (this.config.debug) console.log("[SilentWatch] Ignored event:", event);
       return;
     }
 
-    this.pendingEvents.push(event);
-    if (this.config.debug) console.log("[SilentWatch] Event queued:", event);
-    this.scheduleFlush();
+    // Debounce logging to avoid duplicate logs during rapid UI changes
+    if (this.debounceTimer) clearTimeout(this.debounceTimer);
+    this.debounceTimer = setTimeout(() => {
+      this.pendingEvents.push(event);
+      if (this.config.debug) console.log("[SilentWatch] Event queued:", event);
+      this.scheduleFlush();
+      this.debounceTimer = null;
+    }, this.debounceInterval);
   }
 
   log(description: string) {
@@ -95,6 +101,5 @@ export class SilentWatch {
   }
 }
 
-// Utilities
 export const initSilentWatch = (config?: SilentWatchConfig) => new SilentWatch(config);
 export const createSilentWatch = initSilentWatch;
