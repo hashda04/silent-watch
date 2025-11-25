@@ -2,7 +2,7 @@
 
 ## **Project Overview**
 
-**SilentWatch** is a JavaScript library to detect **silent UI workflow failures** in web applications.
+**SilentWatch** is a TypeScript library to detect **silent UI workflow failures** in web applications.
 It automatically tracks user interactions (clicks, form submissions) and reports “silent failures” to a backend. These failures are logged in MongoDB and can trigger **Slack notifications** and **email alerts** when thresholds are exceeded.
 
 This is ideal for tracking UX issues where users attempt actions but nothing happens.
