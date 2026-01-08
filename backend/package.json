@@ -6,8 +6,9 @@
   "types": "dist/watcher.d.ts",
   "type": "module",
   "scripts": {
-    "build": "tsup src/core/watcher.ts --format esm,cjs --dts --out-dir dist --external:node-fetch",
-    "dev": "tsup src/core/watcher.ts --watch --format esm,cjs --dts --out-dir dist --external:node-fetch"
+   "build": "tsup ../src/core/watcher.ts --format esm,cjs --dts --out-dir dist --external node-fetch",
+"dev": "tsup ../src/core/watcher.ts --watch --format esm,cjs --dts --out-dir dist --external node-fetch",
+   "start": "node server.js"
   },
   "keywords": [
     "silent-watch",
@@ -24,5 +25,14 @@
   "devDependencies": {
     "tsup": "^8.5.0",
     "typescript": "^5.2.2"
+  },
+  "dependencies": {
+    "cors": "^2.8.5",
+    "dotenv": "^17.2.3",
+    "express": "^5.1.0",
+    "express-rate-limit": "^8.1.0",
+    "mongoose": "^8.19.2",
+    "node-cron": "^4.2.1",
+    "nodemailer": "^7.0.10"
   }
 }

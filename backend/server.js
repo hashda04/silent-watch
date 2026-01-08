@@ -1,3 +1,5 @@
+// server.js — corrected and cleaned version
+
 import express from "express";
 import mongoose from "mongoose";
 import cors from "cors";
@@ -13,16 +15,37 @@ const app = express();
 const PORT = process.env.PORT || 5000;
 
 // --- API Keys ---
-const API_KEYS = process.env.API_KEY_LIST.split(",").map(k => k.trim());
+const API_KEYS = (process.env.API_KEY_LIST || "")
+  .split(",")
+  .map((k) => k.trim())
+  .filter(Boolean);
+if (API_KEYS.length === 0) {
+  console.warn("[SilentWatch] Warning: API_KEY_LIST is empty or not set. Requests will be rejected.");
+}
 console.log("[SilentWatch] Allowed API Keys:", API_KEYS);
+
+// Developer email map: env example -> "key1:dev1@example.com,key2:dev2@example.com"
+const DEV_EMAIL_MAP = (process.env.DEVELOPER_EMAIL_MAP || "")
+  .split(",")
+  .map((s) => s.trim())
+  .filter(Boolean)
+  .reduce((map, pair) => {
+    const [k, email] = pair.split(":").map((p) => p && p.trim());
+    if (k && email) map[k] = email;
+    return map;
+  }, {});
+
+function getDeveloperEmail(apiKey) {
+  return DEV_EMAIL_MAP[apiKey] || process.env.EMAIL_TO || null;
+}
 
 // --- MongoDB ---
 mongoose
-  .connect(process.env.MONGO_URI)
+  .connect(process.env.MONGO_URI || "mongodb://127.0.0.1:27017/silentwatch")
   .then(() => console.log("[SilentWatch] MongoDB connected"))
   .catch((err) => {
     console.error("[SilentWatch] MongoDB connection error:", err);
-    process.exit(1);
+    // don't exit — allow local dev without DB if desired
   });
 
 // --- Schema + TTL ---
@@ -34,7 +57,10 @@ const logSchema = new mongoose.Schema({
 });
 
 const retentionDays = parseInt(process.env.LOG_RETENTION_DAYS || "30", 10);
-logSchema.index({ timestamp: 1 }, { expireAfterSeconds: retentionDays * 86400 });
+if (!Number.isFinite(retentionDays) || retentionDays <= 0) {
+  console.warn("[SilentWatch] Invalid LOG_RETENTION_DAYS, defaulting to 30");
+}
+logSchema.index({ timestamp: 1 }, { expireAfterSeconds: (retentionDays || 30) * 86400 });
 
 const Log = mongoose.model("Log", logSchema);
 
@@ -49,9 +75,44 @@ const limiter = rateLimit({
 });
 app.use(limiter);
 
-// API key check
+// --- Alerts: email transporter & helper (moved before routes) ---
+const transporter = nodemailer.createTransport({
+  host: process.env.SMTP_HOST || "smtp.gmail.com",
+  port: Number(process.env.SMTP_PORT) || 465,
+  secure: (process.env.SMTP_SECURE === "true") || (Number(process.env.SMTP_PORT) === 465),
+  auth: {
+    user: process.env.SMTP_USER,
+    pass: process.env.SMTP_PASS,
+  },
+});
+
+// sendEmailAlert helper
+async function sendEmailAlert(subject, message, to) {
+  const recipient = to || process.env.EMAIL_TO;
+  if (!process.env.SMTP_USER || !process.env.SMTP_PASS || !recipient) {
+    console.warn("[SilentWatch] Email not sent: SMTP or recipient not configured.");
+    return;
+  }
+  try {
+    await transporter.sendMail({
+      from: process.env.EMAIL_FROM || process.env.SMTP_USER,
+      to: recipient,
+      subject,
+      text: message,
+    });
+    console.log("[SilentWatch] Email alert sent to", recipient);
+  } catch (err) {
+    console.error("[SilentWatch] Email alert failed:", err && err.message ? err.message : err);
+  }
+}
+
+// --- API key check middleware ---
 app.use((req, res, next) => {
   const apiKey = req.headers["x-api-key"];
+  if (!API_KEYS.length) {
+    // If no API keys configured, reject for safety.
+    return res.status(403).json({ error: "Forbidden: No API keys configured on server" });
+  }
   if (!API_KEYS.includes(apiKey)) {
     return res.status(403).json({ error: "Forbidden: Invalid API Key" });
   }
@@ -62,40 +123,73 @@ app.use((req, res, next) => {
 // --- Routes ---
 app.post("/log", async (req, res) => {
   try {
-    const log = new Log({ ...req.body, apiKey: req.apiKey });
+    const payload = { ...req.body, apiKey: req.apiKey };
+    const log = new Log(payload);
     await log.save();
-    console.log("[SilentWatch] Log saved:", req.body);
+    console.log("[SilentWatch Backend] Received log:", JSON.stringify(req.body, null, 2));
+
+    // If it's a silent failure or a script error, send email immediately
+    const event = req.body.event || {};
+    const isFailure = !!(event.silentFailure || event.failureType || event.type === "uiError");
+    if (isFailure) {
+      const subject = `🚨 SilentWatch Alert: ${event.failureType || event.errorType || "UI Failure"}`;
+
+      // --- added code ---
+      const message = [
+        `A UI failure was detected for API key: ${req.apiKey}`,
+        `Timestamp: ${new Date().toISOString()}`,
+        `Type: ${event.failureType || event.errorType || event.type || "Unknown"}`,
+        `Description: ${event.description || event.details || "No description provided"}`,
+        "",
+        "Full event payload:",
+        JSON.stringify(event, null, 2),
+      ].join("\n");
+      const devEmail = getDeveloperEmail(req.apiKey);
+      await sendEmailAlert(subject, message, devEmail);
+      // --- end added code ---
+    }
+
     res.json({ status: "ok" });
   } catch (err) {
-    console.error("Error saving log:", err);
+    console.error("Error saving log or sending email:", err);
     res.status(500).json({ status: "error" });
   }
 });
 
 // Fetch recent logs (optional: filter by API key)
 app.get("/logs", async (req, res) => {
-  const logs = await Log.find({ apiKey: req.apiKey }).sort({ timestamp: -1 }).limit(100);
-  res.json(logs);
+  try {
+    const logs = await Log.find({ apiKey: req.apiKey }).sort({ timestamp: -1 }).limit(100);
+    res.json(logs);
+  } catch (err) {
+    console.error("Error fetching logs:", err);
+    res.status(500).json({ error: "Failed to fetch logs" });
+  }
 });
 
 // Stats per website/user
 app.get("/stats", async (req, res) => {
-  const since = new Date(Date.now() - 5 * 60 * 1000);
-  const total = await Log.countDocuments({ timestamp: { $gte: since }, apiKey: req.apiKey });
-  const failures = await Log.countDocuments({
-    timestamp: { $gte: since },
-    "event.silentFailure": true,
-    apiKey: req.apiKey,
-  });
-  res.json({
-    total,
-    failures,
-    failureRate: total ? (failures / total) * 100 : 0,
-  });
+  try {
+    const since = new Date(Date.now() - 5 * 60 * 1000);
+    const total = await Log.countDocuments({ timestamp: { $gte: since }, apiKey: req.apiKey });
+    const failures = await Log.countDocuments({
+      timestamp: { $gte: since },
+      "event.silentFailure": true,
+      apiKey: req.apiKey,
+    });
+    res.json({
+      total,
+      failures,
+      failureRate: total ? (failures / total) * 100 : 0,
+    });
+  } catch (err) {
+    console.error("Error fetching stats:", err);
+    res.status(500).json({ error: "Failed to fetch stats" });
+  }
 });
 
 // --- Alerts ---
-// Slack
+// Slack helper (keeps as-is)
 async function sendSlackAlert(message) {
   if (!process.env.SLACK_WEBHOOK) return;
   try {
@@ -106,31 +200,6 @@ async function sendSlackAlert(message) {
     });
   } catch (err) {
     console.error("Slack alert failed:", err);
-  }
-}
-
-// Email
-const transporter = nodemailer.createTransport({
-  host: process.env.SMTP_HOST,
-  port: Number(process.env.SMTP_PORT) || 465,
-  secure: process.env.SMTP_SECURE === "true",
-  auth: {
-    user: process.env.SMTP_USER,
-    pass: process.env.SMTP_PASS,
-  },
-});
-
-async function sendEmailAlert(subject, message) {
-  if (!process.env.SMTP_USER || !process.env.SMTP_PASS) return;
-  try {
-    await transporter.sendMail({
-      from: process.env.EMAIL_FROM,
-      to: process.env.EMAIL_TO,
-      subject,
-      text: message,
-    });
-  } catch (err) {
-    console.error("Email alert failed:", err);
   }
 }
 
@@ -148,13 +217,19 @@ cron.schedule("*/5 * * * *", async () => {
       });
       const failureRate = total ? (failures / total) * 100 : 0;
 
-      console.log(`[${new Date().toISOString()}] API_KEY: ${apiKey} | Total: ${total}, Failures: ${failures}, Rate: ${failureRate.toFixed(2)}%`);
+      console.log(
+        `[${new Date().toISOString()}] API_KEY: ${apiKey} | Total: ${total}, Failures: ${failures}, Rate: ${failureRate.toFixed(
+          2
+        )}%`
+      );
 
-      if (failureRate > (process.env.FAILURE_RATE_THRESHOLD || 20)) {
+      const threshold = Number(process.env.FAILURE_RATE_THRESHOLD || 20);
+      if (failureRate > threshold) {
         const alertMsg = `🚨 High Silent Failures for API_KEY ${apiKey}: ${failureRate.toFixed(2)}% in last 5 minutes.`;
         console.log(alertMsg);
         await sendSlackAlert(alertMsg);
-        await sendEmailAlert("SilentWatch Alert", alertMsg);
+        // send aggregated alert to developer email for this apiKey (or fallback)
+        await sendEmailAlert("SilentWatch Alert", alertMsg, getDeveloperEmail(apiKey));
       }
     }
   } catch (err) {
@@ -163,7 +238,8 @@ cron.schedule("*/5 * * * *", async () => {
 });
 
 // --- Start Server ---
-app.listen(PORT, () => {
-  console.log(`[SilentWatch Backend] Running on http://localhost:${PORT}`);
+app.listen(PORT, "0.0.0.0", () => {
+  console.log(`[SilentWatch Backend] Running on http://0.0.0.0:${PORT}`);
   console.log(`[SilentWatch Backend] Log retention: ${retentionDays} days`);
 });
+
