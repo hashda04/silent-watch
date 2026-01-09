@@ -3,9 +3,18 @@
   "version": "1.0.0",
   "description": "Detect silent UI workflow failures in web apps and send them to backend.",
   "main": "dist/index.js",
+  "module": "dist/index.js",
   "types": "dist/index.d.ts",
+  "exports": {
+    ".": {
+      "import": "./dist/index.js",
+      "require": "./dist/index.js"
+    }
+  },
+  "type": "module",
   "scripts": {
-    "build": "tsc",
+    "tsc": "tsc",
+    "build": "npx tsup src/core/watcher.ts --format esm --dts --out-dir dist",
     "prepublishOnly": "npm run build"
   },
   "keywords": [
@@ -22,7 +31,8 @@
   },
   "devDependencies": {
     "@types/node-fetch": "^2.6.13",
+    "ts-node": "^10.9.2",
     "tsup": "^8.5.0",
-    "typescript": "^5.9.2"
+    "typescript": "^5.9.3"
   }
 }
